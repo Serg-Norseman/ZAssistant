@@ -194,7 +194,11 @@ public class FileSystemService : IFileSystem
 
         string validPath = ValidateAndGetPath(path);
         string originalContent = File.ReadAllText(validPath);
-        Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        //Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
+        replacement = Regex.Unescape(replacement);
+
         string newContent = regex.Replace(originalContent, replacement);
         File.WriteAllText(validPath, newContent);
         return true;

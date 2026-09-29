@@ -26,6 +26,16 @@ public class MemoryEntity
 
     [Column("updated_at")]
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+
+    public MemoryEntity Clone()
+    {
+        var clone = new MemoryEntity();
+        clone.Id = Id;
+        clone.Name = Name;
+        clone.Type = Type;
+        clone.UpdatedAt = UpdatedAt;
+        return clone;
+    }
 }
 
 

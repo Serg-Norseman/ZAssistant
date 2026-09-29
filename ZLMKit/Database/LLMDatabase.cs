@@ -455,24 +455,33 @@ public static class LLMDatabase
         if (string.IsNullOrEmpty(type)) {
             return fConnection.Table<MemoryEntity>().ToList();
         } else {
-            return fConnection.Query<MemoryEntity>("select [id], [name], [type] from [memory_entities] where [type] = ?", type);
+            return fConnection.Query<MemoryEntity>("select [id], [name], [type] from [memory_entities] where lower([type]) = ?", type.ToLowerInvariant());
         }
     }
 
     internal static void InsertEntity(MemoryEntity entity)
     {
+        // avoid `no such table: QMemoryEntity`
+        if (entity is QMemoryEntity) entity = entity.Clone();
+
         CheckConnection();
         fConnection.Insert(entity);
     }
 
     internal static void UpdateEntity(MemoryEntity entity)
     {
+        // avoid `no such table: QMemoryEntity`
+        if (entity is QMemoryEntity) entity = entity.Clone();
+
         CheckConnection();
         fConnection.Update(entity);
     }
 
     internal static void DeleteEntity(MemoryEntity entity)
     {
+        // avoid `no such table: QMemoryEntity`
+        if (entity is QMemoryEntity) entity = entity.Clone();
+
         CheckConnection();
         fConnection.Delete(entity);
     }
