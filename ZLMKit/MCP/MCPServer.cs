@@ -625,7 +625,8 @@ public class MCPServer : IMCPServer
                 response.Headers.Add("Access-Control-Allow-Origin", "*");
             }
             response.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization");
+            response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id");
+            response.Headers.Add("Access-Control-Expose-Headers", "Mcp-Session-Id");
 
             // If it is a preflight request from the browser or LM Studio/Jan, respond with OK immediately.
             if (request.HttpMethod == "OPTIONS") {
@@ -635,7 +636,7 @@ public class MCPServer : IMCPServer
             }
         }
 
-        string sessionId = request.QueryString["sessionId"];
+        string? sessionId = request.QueryString["sessionId"] ?? request.Headers["Mcp-Session-Id"];
         try {
             // --- GET Processing (SSE Stream) ---
             if (request.HttpMethod == "GET") {
@@ -644,6 +645,7 @@ public class MCPServer : IMCPServer
                 response.ContentType = "text/event-stream";
                 response.Headers.Add("Cache-Control", "no-cache");
                 response.Headers.Add("Connection", "keep-alive");
+                response.Headers.Add("Mcp-Session-Id", sessionId);
 
                 var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions {
                     SingleWriter = true,
@@ -654,7 +656,7 @@ public class MCPServer : IMCPServer
                 using var writer = new StreamWriter(response.OutputStream, new UTF8Encoding(false));
 
                 try {
-                    // Instantly send the client their endpoint in SSE format
+                    // Instantly send the client their endpoint in SSE format (for old clients)
                     await writer.WriteAsync($"event: endpoint\ndata: /mcp/?sessionId={sessionId}\n\n");
                     await writer.FlushAsync();
 
@@ -681,18 +683,43 @@ public class MCPServer : IMCPServer
                     Log($"POST received: {jsonRpcRequest[..Math.Min(150, jsonRpcRequest.Length)]}...");
                 }
 
-                string jsonRpcResponse = ProcessSSERequest(jsonRpcRequest);
+                // Check if this is an initialization request "initialize"
+                bool isInitialize = jsonRpcRequest.Contains("\"method\"") && jsonRpcRequest.Contains("\"initialize\"");
                 bool isNotification = !jsonRpcRequest.Contains("\"id\"");
 
-                if (!string.IsNullOrEmpty(jsonRpcResponse)) {
-                    string formatted = $"data: {jsonRpcResponse.Replace("\r", "").Replace("\n", "")}\n\n";
+                // If this is a new client sent initialize via POST without a session
+                if (isInitialize && string.IsNullOrEmpty(sessionId)) {
+                    sessionId = Guid.NewGuid().ToString("N");
+                }
 
-                    if (!string.IsNullOrEmpty(sessionId) && fActiveSessions.TryGetValue(sessionId, out var channel)) {
-                        await channel.Writer.WriteAsync(formatted);
-                    } else if (!isNotification) {
-                        Log($"⚠️ Response generated, but no active SSE session found for sessionId={sessionId}");
+                string jsonRpcResponse = ProcessSSERequest(jsonRpcRequest);
+
+                if (!string.IsNullOrEmpty(jsonRpcResponse)) {
+                    // New logic (Streamable HTTP): If this is initialize or we don't have an active SSE channel,
+                    // we must return a JSON response synchronously in the body of the HTTP POST response.
+                    if (isInitialize || string.IsNullOrEmpty(sessionId) || !fActiveSessions.ContainsKey(sessionId)) {
+                        response.ContentType = "application/json";
+                        if (!string.IsNullOrEmpty(sessionId)) {
+                            response.Headers.Add("Mcp-Session-Id", sessionId);
+                        }
+                        response.StatusCode = (int)HttpStatusCode.OK; // 200 OK for direct return
+
+                        using var writer = new StreamWriter(response.OutputStream, new UTF8Encoding(false));
+                        await writer.WriteAsync(jsonRpcResponse);
+                        await writer.FlushAsync();
                     }
-                    response.StatusCode = (int)HttpStatusCode.Accepted; // 202 Accepted
+                    // Old logic: if a session already exists and the stream is active, we send the response through the SSE channel.
+                    else {
+                        string formatted = $"data: {jsonRpcResponse.Replace("\r", "").Replace("\n", "")}\n\n";
+
+                        if (fActiveSessions.TryGetValue(sessionId, out var channel)) {
+                            await channel.Writer.WriteAsync(formatted);
+                            response.StatusCode = (int)HttpStatusCode.Accepted; // 202 Accepted
+                        } else if (!isNotification) {
+                            Log($"⚠️ Response generated, but no active SSE session found for sessionId={sessionId}");
+                            response.StatusCode = (int)HttpStatusCode.InternalServerError;
+                        }
+                    }
                 } else {
                     response.StatusCode = (int)HttpStatusCode.NoContent; // 204 No Content
                 }
