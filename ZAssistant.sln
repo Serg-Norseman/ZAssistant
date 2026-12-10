@@ -17,8 +17,6 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ZLMKit", "ZLMKit\ZLMKit.csp
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ZLMKit.Tests", "ZLMKit.Tests\ZLMKit.Tests.csproj", "{C9957456-B4AF-B1A9-C5D0-9B261429A6E0}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ZAssistant", "ZAssistant\ZAssistant.csproj", "{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}"
-EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Linux = Debug|Linux
@@ -65,18 +63,6 @@ Global
 		{C9957456-B4AF-B1A9-C5D0-9B261429A6E0}.Release|MacOS.Build.0 = Release|Any CPU
 		{C9957456-B4AF-B1A9-C5D0-9B261429A6E0}.Release|MSWin64.ActiveCfg = Release|Any CPU
 		{C9957456-B4AF-B1A9-C5D0-9B261429A6E0}.Release|MSWin64.Build.0 = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|Linux.ActiveCfg = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|Linux.Build.0 = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|MacOS.ActiveCfg = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|MacOS.Build.0 = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|MSWin64.ActiveCfg = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Debug|MSWin64.Build.0 = Debug|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|Linux.ActiveCfg = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|Linux.Build.0 = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|MacOS.ActiveCfg = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|MacOS.Build.0 = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|MSWin64.ActiveCfg = Release|Any CPU
-		{8F5E2B94-4829-AB75-48AE-2B82CBE2F962}.Release|MSWin64.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
