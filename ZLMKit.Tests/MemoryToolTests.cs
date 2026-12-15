@@ -11,79 +11,18 @@ namespace ZLMKit.Tests;
 [TestFixture]
 public class MemoryToolTests : MCPToolTests
 {
-    public MemoryToolTests() : base()
+    [OneTimeSetUp]
+    public void FixtureSetup()
+    {
+        InitDatabase("memory");
+    }
+
+    [SetUp]
+    public void TestSetup()
     {
         LLMDatabase.ClearDatabase();
     }
 
-    /*#region Context Tools Tests
-
-    [Test]
-    public async Task Test_GetContextSummaryTool_ExecuteTool()
-    {
-        // Arrange
-        var tool = new GetContextSummaryTool();
-        string sessionId = "test-session-id";
-        string jsonString = $"{{ \"session_id\": \"{sessionId}\" }}";
-        using var doc = JsonDocument.Parse(jsonString);
-        JsonElement args = doc.RootElement;
-
-        // Act
-        var result = await tool.ExecuteTool(fContext, args);
-
-        // Assert
-        Assert.IsNotNull(result);
-        Assert.IsTrue(result.Count > 0);
-        Assert.IsNotEmpty(result[0].Text);
-    }
-
-    [Test]
-    public async Task Test_GetContextSummaryTool_ExecuteTool_MissingSessionId_ThrowsException()
-    {
-        // Arrange
-        var tool = new GetContextSummaryTool();
-        string jsonString = "{}";
-        using var doc = JsonDocument.Parse(jsonString);
-        JsonElement args = doc.RootElement;
-
-        // Act & Assert
-        Assert.ThrowsAsync<ArgumentException>(() => tool.ExecuteTool(fContext, args));
-    }
-
-    [Test]
-    public async Task Test_SaveChatMilestoneTool_ExecuteTool()
-    {
-        // Arrange
-        var tool = new SaveChatMilestoneTool();
-        string sessionId = "test-session-id";
-        string userLine = "Hello, how can you help me?";
-        string assistantLine = "I can help you with genealogical research.";
-        string jsonString = $"{{ \"session_id\": \"{sessionId}\", \"user_line\": \"{userLine}\", \"assistant_line\": \"{assistantLine}\" }}";
-        using var doc = JsonDocument.Parse(jsonString);
-        JsonElement args = doc.RootElement;
-
-        // Act
-        var result = await tool.ExecuteTool(fContext, args);
-
-        // Assert
-        Assert.IsNotNull(result);
-        Assert.IsTrue(result.Count > 0);
-        //Assert.IsTrue(result[0].Text.Contains("✅'], ['Test]
-    }
-
-    public void Test_SaveChatMilestoneTool_ExecuteTool_MissingRequiredParameters_ThrowsException()
-    {
-        // Arrange
-        var tool = new SaveChatMilestoneTool();
-        string jsonString = "{}";
-        using var doc = JsonDocument.Parse(jsonString);
-        JsonElement args = doc.RootElement;
-
-        // Act & Assert
-        Assert.Throws<ArgumentException>(() => tool.ExecuteTool(fContext, args));
-    }
-
-    #endregion*/
 
     #region Memory Tools Tests
 
@@ -140,16 +79,21 @@ public class MemoryToolTests : MCPToolTests
         Assert.IsTrue(result[0].Text.Contains("entity with this name exists"));
     }
 
-    public void Test_StoreFactTool_ExecuteTool_MissingFact_ThrowsException()
+    [Test]
+    public void Test_StoreFactTool_ExecuteTool_MissingName_ReturnsError()
     {
-        // Arrange
+        // Arrange: a new entity must have a name
         var tool = new UpsertMemoryEntityTool();
         string jsonString = "{}";
         using var doc = JsonDocument.Parse(jsonString);
         JsonElement args = doc.RootElement;
 
-        // Act & Assert
-        Assert.Throws<ArgumentException>(() => tool.ExecuteTool(fContext, args));
+        // Act
+        var result = tool.ExecuteTool(fContext, args);
+
+        // Assert
+        Assert.IsTrue(result[0].Text.Contains("❌"));
+        Assert.IsTrue(result[0].Text.Contains("name is required"));
     }
 
     [Test]
@@ -395,9 +339,6 @@ public class MemoryToolTests : MCPToolTests
         using var doc2 = JsonDocument.Parse($"{{ \"entity_id\": \"test:fts2\", \"name\": \"Тест FTS 2\", \"type\": \"test\", \"content\": \"Этот документ содержит другое слово: шазам\" }}");
         storeTool.ExecuteTool(fContext, doc2.RootElement);
 
-        // Give FTS time to index (in a real test environment, we might need to ensure 
-        // the triggers have time to populate the FTS table)
-        System.Threading.Thread.Sleep(100);
 
         // Test direct FTS database search
         var ftsResults = LLMDatabase.SearchMemoryEntitiesFTS("абракадабра", 5);
@@ -430,8 +371,6 @@ public class MemoryToolTests : MCPToolTests
         var result = service.AddOrUpdateEntity(fContext, -1, "FTS Test Entity", "test", "This is a test entity for FTS functionality with абракадабра keyword");
         Assert.IsTrue(result > 0);
 
-        // Wait a bit for the triggers to populate the FTS table
-        System.Threading.Thread.Sleep(100);
 
         // Test FTS search
         var ftsResults = LLMDatabase.SearchMemoryEntitiesFTS("абракадабра", 5);
@@ -443,6 +382,71 @@ public class MemoryToolTests : MCPToolTests
         var noResults = LLMDatabase.SearchMemoryEntitiesFTS("несуществующееслово", 5);
         Assert.IsNotNull(noResults);
         Assert.IsTrue(noResults.Count == 0, "FTS should not find non-existent terms");
+    }
+
+    #endregion
+
+    #region Memory Hygiene Tests [M5]
+
+    [Test]
+    public void Test_ObservationDuplicate_Skipped()
+    {
+        var tool = new UpsertMemoryEntityTool();
+        string name = $"dedup_{Convert.ToHexString(Guid.NewGuid().ToByteArray())[..4]}";
+        string fact = " duplicate check fact for hygiene tests ";
+
+        using var doc1 = JsonDocument.Parse($"{{ \"name\": \"{name}\", \"type\": \"test\", \"content\": \"{fact}\" }}");
+        var result1 = tool.ExecuteTool(fContext, doc1.RootElement);
+        Assert.IsTrue(result1[0].Text.Contains("✅"));
+        string id = Regex.Match(result1[0].Text, @"ID:\s*(\d+)").Groups[1].Value;
+
+        // Same content once more: must stay idempotent, no second observation
+        using var doc2 = JsonDocument.Parse($"{{ \"entity_id\": {id}, \"name\": \"{name}\", \"content\": \"{fact}\" }}");
+        var result2 = tool.ExecuteTool(fContext, doc2.RootElement);
+        Assert.IsTrue(result2[0].Text.Contains("✅"));
+
+        var observations = LLMDatabase.GetObservationsByEntityId(int.Parse(id));
+        Assert.AreEqual(1, observations.Count, "exact duplicate observation must not be stored twice");
+    }
+
+    [Test]
+    public void Test_ObservationTooLong_Rejected()
+    {
+        var tool = new UpsertMemoryEntityTool();
+        string name = $"toolong_{Convert.ToHexString(Guid.NewGuid().ToByteArray())[..4]}";
+        string longContent = new string('x', MemoryService.MaxObservationChars + 1);
+
+        using var doc = JsonDocument.Parse($"{{ \"name\": \"{name}\", \"type\": \"test\", \"content\": \"{longContent}\" }}");
+        Assert.Throws<ArgumentException>(() => tool.ExecuteTool(fContext, doc.RootElement));
+    }
+
+    [Test]
+    public void Test_NewEntityWithoutName_Rejected()
+    {
+        var tool = new UpsertMemoryEntityTool();
+        using var doc = JsonDocument.Parse("{ \"type\": \"test\", \"content\": \"no name given\" }");
+        var result = tool.ExecuteTool(fContext, doc.RootElement);
+
+        Assert.IsTrue(result[0].Text.Contains("❌"));
+        Assert.IsTrue(result[0].Text.Contains("name is required"));
+    }
+
+    [Test]
+    public void Test_SearchResults_NeutralWrapper_NoImperativeInstruction()
+    {
+        var storeTool = new UpsertMemoryEntityTool();
+        string name = $"neutral_{Convert.ToHexString(Guid.NewGuid().ToByteArray())[..4]}";
+        using var docStore = JsonDocument.Parse($"{{ \"name\": \"{name}\", \"type\": \"test\", \"content\": \"neutral wrapper probe абракадабра\" }}");
+        storeTool.ExecuteTool(fContext, docStore.RootElement);
+
+        var searchTool = new SearchMemoryTool();
+        using var docSearch = JsonDocument.Parse("{ \"query\": \"neutral wrapper probe\" }");
+        var result = searchTool.ExecuteTool(fContext, docSearch.RootElement);
+
+        string text = result[0].Text;
+        Assert.IsTrue(text.Contains("<memory"), text);
+        Assert.IsFalse(text.Contains("<instruction>"), "imperative instruction block must not be returned to the model");
+        Assert.IsFalse(text.Contains("<guidance>"), "imperative guidance block must not be returned to the model");
     }
 
     #endregion

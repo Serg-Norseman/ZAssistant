@@ -40,7 +40,10 @@ public class MCPResponse
     [JsonPropertyName("jsonrpc")]
     public string JsonRpc { get; set; }
 
+    // The id member is REQUIRED in a JSON-RPC response even for parse errors
+    // (where it is null), so it must not be dropped by WhenWritingNull.
     [JsonPropertyName("id")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public JsonElement? Id { get; set; }
 
     [JsonPropertyName("result")]
@@ -77,6 +80,14 @@ public class MCPError
             Code = code,
             Message = ex.Message,
             Data = new { ex.StackTrace }
+        };
+    }
+
+    public static MCPError ParseError(string message)
+    {
+        return new MCPError {
+            Code = -32700,
+            Message = message
         };
     }
 
@@ -349,7 +360,7 @@ public class Annotations
 public class MCPInitializeResult
 {
     [JsonPropertyName("protocolVersion")]
-    public string ProtocolVersion { get; set; } = "2024-11-05";
+    public string ProtocolVersion { get; set; } = "2025-11-25";
 
     [JsonPropertyName("capabilities")]
     public MCPCapabilities Capabilities { get; set; } = new();

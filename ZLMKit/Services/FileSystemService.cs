@@ -18,6 +18,16 @@ namespace ZLMKit.Services;
 
 public class FileSystemService : IFileSystem
 {
+    // Safety limits: the stdio host is a single-threaded loop and the HTTP host processes
+    // requests in parallel; in both cases an unrestricted operation can hang the loop
+    // or exhaust memory. Internal static to allow adjusting in tests.
+    internal static TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(2000);
+    private const long MaxReadFileBytes = 10 * 1024 * 1024;   // 10 MB for text operations
+    private const long MaxImageFileBytes = 20 * 1024 * 1024;  // 20 MB for binary streams (base64 inflates 4/3)
+    private const long MaxGrepFileBytes = 2 * 1024 * 1024;    // 2 MB per file scanned by grep
+    private const int MaxGrepResults = 500;
+    private const int MaxGrepDepth = 16;
+
     private readonly HashSet<string> _allowedDirectories;
 
     public FileSystemService(IEnumerable<string> allowedDirectories)
@@ -47,15 +57,25 @@ public class FileSystemService : IFileSystem
         return fullPath;
     }
 
+    private static void CheckReadSize(string validPath, long maxBytes)
+    {
+        var fileInfo = new FileInfo(validPath);
+        if (fileInfo.Exists && fileInfo.Length > maxBytes) {
+            throw new InvalidOperationException($"File is too large: {fileInfo.Length:N0} bytes (limit: {maxBytes:N0}). Read it in parts using offset/limit.");
+        }
+    }
+
     public string ReadFile(string path)
     {
         string validPath = ValidateAndGetPath(path);
+        CheckReadSize(validPath, MaxReadFileBytes);
         return File.ReadAllText(validPath, Encoding.UTF8);
     }
 
     public string ReadFile(string path, int offset, int limit)
     {
         string validPath = ValidateAndGetPath(path);
+        CheckReadSize(validPath, MaxReadFileBytes);
         string[] lines = File.ReadAllLines(validPath, Encoding.UTF8);
 
         if (offset < 0 || offset >= lines.Length) {
@@ -76,6 +96,7 @@ public class FileSystemService : IFileSystem
     public Stream ReadStream(string path)
     {
         string validPath = ValidateAndGetPath(path);
+        CheckReadSize(validPath, MaxImageFileBytes);
         return File.OpenRead(validPath);
     }
 
@@ -128,27 +149,85 @@ public class FileSystemService : IFileSystem
     {
         string validPath = ValidateAndGetPath(path);
         var results = new List<string>();
-        var regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        Regex regex;
+        try {
+            regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexMatchTimeout);
+        } catch (ArgumentException ex) {
+            throw new ArgumentException($"Invalid search pattern: {ex.Message}");
+        }
 
         var files = Directory.Exists(validPath)
-            ? Directory.GetFiles(validPath, "*", SearchOption.AllDirectories)
+            ? Directory.GetFiles(validPath, "*", new EnumerationOptions {
+                  RecurseSubdirectories = true,
+                  MaxRecursionDepth = MaxGrepDepth,
+                  IgnoreInaccessible = true
+              })
             : new[] { validPath };
 
+        int skippedBinary = 0;
+        int skippedSize = 0;
+        bool truncated = false;
+
         foreach (var file in files) {
+            if (results.Count >= MaxGrepResults) {
+                truncated = true;
+                break;
+            }
+
             try {
                 string validFilePath = ValidateAndGetPath(file);
+
+                var fileInfo = new FileInfo(validFilePath);
+                if (fileInfo.Length > MaxGrepFileBytes) {
+                    skippedSize++;
+                    continue;
+                }
+
+                if (IsBinaryFile(validFilePath)) {
+                    skippedBinary++;
+                    continue;
+                }
+
                 var lines = File.ReadAllLines(validFilePath, Encoding.UTF8);
                 for (int i = 0; i < lines.Length; i++) {
                     if (regex.IsMatch(lines[i])) {
+                        if (results.Count >= MaxGrepResults) {
+                            truncated = true;
+                            break;
+                        }
                         results.Add($"{Path.GetRelativePath(validPath, validFilePath)}: Line {i + 1}: {lines[i].Trim()}");
                     }
                 }
+
+                if (truncated) break;
+            } catch (RegexMatchTimeoutException) {
+                // A timeout on one file will most likely repeat on all the others:
+                // abort with a clear error instead of silently incomplete results.
+                throw;
             } catch (Exception) {
-                // Пропускаем бинарные файлы или файлы без прав доступа, как в оригинальном MCP
+                // Skip files without access rights or with undecodable content
             }
         }
 
+        if (skippedBinary > 0) results.Add($"[binary files skipped: {skippedBinary}]");
+        if (skippedSize > 0) results.Add($"[oversized files skipped: {skippedSize}]");
+        if (truncated) results.Add($"[results truncated at {MaxGrepResults}]");
+
         return results;
+    }
+
+    private static bool IsBinaryFile(string path)
+    {
+        try {
+            var buffer = new byte[8192];
+            using (var stream = File.OpenRead(path)) {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                return Array.IndexOf(buffer, (byte)0, 0, read) >= 0;
+            }
+        } catch {
+            return false;
+        }
     }
 
     public List<string> GetFileInfo(IRuntimeContext context, string path)
@@ -181,7 +260,7 @@ public class FileSystemService : IFileSystem
 
         string validPath = ValidateAndGetPath(path);
         string contentToAppend = Environment.NewLine + content;
-        File.AppendAllText(validPath, contentToAppend);
+        File.AppendAllText(validPath, contentToAppend, Encoding.UTF8);
     }
 
     public bool UpdateInFile(string path, string pattern, string replacement)
@@ -193,10 +272,11 @@ public class FileSystemService : IFileSystem
             throw new ArgumentNullException(nameof(pattern));
 
         string validPath = ValidateAndGetPath(path);
+        CheckReadSize(validPath, MaxReadFileBytes);
         string originalContent = File.ReadAllText(validPath);
 
         //Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline);
+        Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline, RegexMatchTimeout);
         replacement = Regex.Unescape(replacement);
 
         string newContent = regex.Replace(originalContent, replacement);

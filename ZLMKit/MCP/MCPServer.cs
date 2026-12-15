@@ -19,7 +19,6 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using BSLib;
-using ZLMKit.LMChat;
 using ZLMKit.Protocols;
 using ZLMKit.Services;
 using ZLMKit.Tools;
@@ -29,8 +28,6 @@ namespace ZLMKit.MCP;
 
 public interface IMCPServer
 {
-    ILMChat Chat { get; }
-
     List<MCPContent> ExecuteTool(string toolName, JsonElement args);
 }
 
@@ -41,6 +38,15 @@ public interface IMCPServer
 /// </summary>
 public class MCPServer : IMCPServer
 {
+    /// <summary>
+    /// Protocol versions this server is able to speak.
+    /// </summary>
+    private static readonly string[] SupportedProtocolVersions = {
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"
+    };
+
+    private const string LatestProtocolVersion = "2025-11-25";
+
     private readonly CancellationTokenSource fCancellationToken;
     private readonly JsonSerializerOptions fJsonOptions;
     private static ILogger fLogger;
@@ -49,7 +55,6 @@ public class MCPServer : IMCPServer
     private readonly MCPResourcesListResult fResourcesList;
     private readonly MCPPromptsListResult fPromptsList;
 
-    private ILMChat fChat = null;
     private IRuntimeContext fContext;
     private readonly List<MCPTool> fMCPTools = new List<MCPTool>();
     private readonly Dictionary<string, BaseResource> fResources = new Dictionary<string, BaseResource>();
@@ -59,12 +64,6 @@ public class MCPServer : IMCPServer
     private bool fIsVerboseLogging;
 
     public bool IsRunning { get { return fIsRunning; } }
-
-    public ILMChat Chat
-    {
-        get { return fChat; }
-        set { fChat = value; }
-    }
 
     public IRuntimeContext Context
     {
@@ -98,6 +97,9 @@ public class MCPServer : IMCPServer
             e.Cancel = true;
             fCancellationToken.Cancel();
             Log($"[SIGINT] Interrupt signal received for PID: {fPId}\n");
+            // The blocked stdin read cannot be interrupted gracefully,
+            // so terminate the process after logging.
+            Environment.Exit(0);
         };
 
         var utf8NoBom = new UTF8Encoding(false);
@@ -133,9 +135,17 @@ public class MCPServer : IMCPServer
     }
 
     /// <summary>
+    /// Synchronous wrapper over <see cref="RunAsync"/> for hosts that don't await tasks.
+    /// </summary>
+    public void Run()
+    {
+        RunAsync().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
     /// Main server loop: reads lines from stdin, processes JSON-RPC requests, writes responses to stdout.
     /// </summary>
-    public async void Run()
+    public async Task RunAsync()
     {
         Log("MCP Server started");
 
@@ -150,18 +160,12 @@ public class MCPServer : IMCPServer
                 });
             }
 
-            int nullsBeforeExit = 0;
             var stdin = Console.In;
             while (!fCancellationToken.IsCancellationRequested) {
                 try {
-                    // If line == null -> MCP client closed the stream.
+                    // If line == null -> MCP client closed the stream: exit immediately.
                     string line = await stdin.ReadLineAsync();
-                    if (line == null) {
-                        // 10 attempts to check for a possible failure,
-                        // although if the stream is already closed, it's pointless.
-                        nullsBeforeExit++;
-                        if (nullsBeforeExit >= 10) break;
-                    }
+                    if (line == null) break;
 
                     await ProcessRequest(line);
                 } catch (Exception ex) {
@@ -172,7 +176,7 @@ public class MCPServer : IMCPServer
                 }
             }
         } catch (Exception ex) {
-            Log($"Run().Exception: {ex.Message}");
+            Log($"RunAsync().Exception: {ex.Message}");
         } finally {
             Log("MCP Server stopped");
         }
@@ -218,10 +222,22 @@ public class MCPServer : IMCPServer
         if (RequestsLog)
             Log($"Received: {line}");
 
-        var request = JsonSerializer.Deserialize<MCPRequest>(line, fJsonOptions);
+        MCPRequest request;
+        try {
+            request = JsonSerializer.Deserialize<MCPRequest>(line, fJsonOptions);
+        } catch (JsonException ex) {
+            // Malformed JSON: respond with a parse error and an explicit null id,
+            // as required by the JSON-RPC 2.0 specification.
+            await SendResponse(new MCPResponse {
+                Id = null,
+                Error = MCPError.ParseError(ex.Message)
+            });
+            return;
+        }
 
         if (request == null) {
             await SendResponse(new MCPResponse {
+                Id = null,
                 Error = MCPError.InvalidParams("Invalid request")
             });
             return;
@@ -235,6 +251,7 @@ public class MCPServer : IMCPServer
 
         var response = request.Method switch {
             "initialize" => HandleInitialize(request),
+            "ping" => new MCPResponse { Id = request.Id, Result = new { } },
             "tools/list" => HandleToolsList(request),
             "tools/call" => HandleToolsCall(request),
             "resources/list" => HandleResourcesList(request),
@@ -276,6 +293,7 @@ public class MCPServer : IMCPServer
 
         var response = request.Method switch {
             "initialize" => HandleInitialize(request),
+            "ping" => new MCPResponse { Id = request.Id, Result = new { } },
             "tools/list" => HandleToolsList(request),
             "tools/call" => HandleToolsCall(request),
             "resources/list" => HandleResourcesList(request),
@@ -295,12 +313,26 @@ public class MCPServer : IMCPServer
 
     private static MCPResponse HandleInitialize(MCPRequest request)
     {
-        // Actual protocol version = "2025-11-25".
-        // FIXME: The version is not simply "specified" - it is negotiated
-        // during the initialization process between the client and the server!
+        // The protocol version is negotiated during initialization: if the client
+        // requests a version this server supports, echo it back; otherwise respond
+        // with the latest supported version (as required by the MCP specification).
+        string requestedVersion = null;
+        if (request.Params != null && request.Params.Value.ValueKind == JsonValueKind.Object
+            && request.Params.Value.TryGetProperty("protocolVersion", out var pvElem)
+            && pvElem.ValueKind == JsonValueKind.String) {
+            requestedVersion = pvElem.GetString();
+        }
+
+        string protocolVersion = SupportedProtocolVersions.Contains(requestedVersion)
+            ? requestedVersion
+            : LatestProtocolVersion;
+
+        if (requestedVersion != protocolVersion) {
+            Log($"Protocol version: client requested '{requestedVersion}', responding with '{protocolVersion}'");
+        }
 
         var result = new MCPInitializeResult {
-            ProtocolVersion = "2025-11-25", //"2025-06-18", //"2024-11-05",
+            ProtocolVersion = protocolVersion,
             Capabilities = new MCPCapabilities {
                 Tools = new MCPToolsCapability { ListChanged = false },
                 Resources = new MCPResourcesCapability { Subscribe = false, ListChanged = false },
@@ -353,7 +385,7 @@ public class MCPServer : IMCPServer
                 Result = new { Content = content, IsError = false }
             };
         } catch (Exception ex) {
-            fLogger.WriteError("HandleToolsCall()", ex);
+            fLogger?.WriteError("HandleToolsCall()", ex);
 
             return new MCPResponse {
                 Id = request.Id,
@@ -482,7 +514,7 @@ public class MCPServer : IMCPServer
         }
     }
 
-    public void InitFeatures(bool tdeMode, bool ragMode)
+    public void InitFeatures(bool tdeMode)
     {
         fTDE = tdeMode;
 
@@ -516,6 +548,9 @@ public class MCPServer : IMCPServer
             RegisterTool(new SearchMemoryTool(), true);
             RegisterTool(new UpsertMemoryEntityTool(), true);
             RegisterTool(new AddMemoryRelationTool(), true);
+            RegisterTool(new GetMemoryRelationTool(), true);
+            RegisterTool(new UpdateMemoryRelationTool(), true);
+            RegisterTool(new DeleteMemoryRelationTool(), true);
             RegisterTool(new GetKnowledgeSubgraphTool(), true);
             RegisterTool(new GetMemoryEntityTool(), true);
             RegisterTool(new DeleteMemoryEntityTool(), true);
@@ -533,11 +568,6 @@ public class MCPServer : IMCPServer
             RegisterTool(new CreateAssistantTaskTool(), true);
             RegisterTool(new UpdateAssistantTaskTool(), true);
             RegisterTool(new ChangeTaskStatusTool(), true);
-        }
-
-        if (ragMode) {
-            //RegisterTool(new GetContextSummaryTool(), true);
-            //RegisterTool(new SaveChatMilestoneTool(), true);
         }
     }
 
@@ -585,10 +615,17 @@ public class MCPServer : IMCPServer
     // Channel storage for sending messages to an SSE stream
     private readonly ConcurrentDictionary<string, Channel<string>> fActiveSessions = new();
     private HttpListener fListener;
+    private string fAuthToken;
 
     public async Task StartAsync(string host, int port, bool enableCors, string allowedHosts, bool verboseLogging)
     {
+        await StartAsync(host, port, enableCors, allowedHosts, verboseLogging, null);
+    }
+
+    public async Task StartAsync(string host, int port, bool enableCors, string allowedHosts, bool verboseLogging, string authToken)
+    {
         fIsVerboseLogging = verboseLogging;
+        fAuthToken = authToken;
 
         string listenHost = host == "localhost" ? "127.0.0.1" : host;
         fListener = new HttpListener();
@@ -597,6 +634,7 @@ public class MCPServer : IMCPServer
 
         fIsRunning = true;
         Log($"MCP server is running on http://{listenHost}:{port}/mcp/");
+        Log($"Auth: {(string.IsNullOrEmpty(authToken) ? "disabled" : "bearer token required")}; CORS: {(enableCors ? $"allowed hosts '{allowedHosts}'" : "disabled")}");
 
         _ = Task.Run(async () => {
             while (fIsRunning && fListener.IsListening) {
@@ -618,19 +656,32 @@ public class MCPServer : IMCPServer
         var response = context.Response;
 
         if (enableCors) {
+            // Echo back the origin only if it is explicitly listed in allowedHosts
+            // ("*" is a deliberate opt-in). No wildcard fallback by default:
+            // with an empty allowedHosts no CORS headers are issued at all.
             string? origin = request.Headers["Origin"];
             if (!string.IsNullOrEmpty(origin) && allowedHosts.Contains(origin)) {
                 response.Headers.Add("Access-Control-Allow-Origin", origin);
-            } else if (string.IsNullOrEmpty(allowedHosts) || allowedHosts == "*") {
-                response.Headers.Add("Access-Control-Allow-Origin", "*");
             }
             response.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id");
             response.Headers.Add("Access-Control-Expose-Headers", "Mcp-Session-Id");
 
-            // If it is a preflight request from the browser or LM Studio/Jan, respond with OK immediately.
+            // If it is a preflight request from a browser or LM Studio/Jan, respond with OK immediately.
             if (request.HttpMethod == "OPTIONS") {
                 response.StatusCode = (int)HttpStatusCode.OK;
+                response.Close();
+                return;
+            }
+        }
+
+        // Bearer token authentication (when configured via StartAsync).
+        if (!string.IsNullOrEmpty(fAuthToken)) {
+            string? authHeader = request.Headers["Authorization"];
+            if (authHeader != "Bearer " + fAuthToken) {
+                Log($"⚠️ Unauthorized request rejected ({request.HttpMethod})");
+                response.StatusCode = (int)HttpStatusCode.Unauthorized;
+                response.Headers.Add("WWW-Authenticate", "Bearer");
                 response.Close();
                 return;
             }
@@ -683,9 +734,16 @@ public class MCPServer : IMCPServer
                     Log($"POST received: {jsonRpcRequest[..Math.Min(150, jsonRpcRequest.Length)]}...");
                 }
 
-                // Check if this is an initialization request "initialize"
-                bool isInitialize = jsonRpcRequest.Contains("\"method\"") && jsonRpcRequest.Contains("\"initialize\"");
-                bool isNotification = !jsonRpcRequest.Contains("\"id\"");
+                // Detect initialization and notifications by parsing the JSON-RPC envelope:
+                // string matching is unreliable, tool arguments may contain "initialize"/"id".
+                MCPRequest parsedRequest = null;
+                try {
+                    parsedRequest = JsonSerializer.Deserialize<MCPRequest>(jsonRpcRequest, fJsonOptions);
+                } catch (JsonException) {
+                    // Broken JSON: keep defaults, ProcessSSERequest reports the parse error
+                }
+                bool isInitialize = parsedRequest != null && parsedRequest.Method == "initialize";
+                bool isNotification = IsNotificationRequest(parsedRequest);
 
                 // If this is a new client sent initialize via POST without a session
                 if (isInitialize && string.IsNullOrEmpty(sessionId)) {

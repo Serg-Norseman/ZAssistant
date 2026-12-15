@@ -8,6 +8,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Text;
 using BSLib;
 using Microsoft.Extensions.Configuration;
@@ -46,29 +47,56 @@ public class RuntimeContext : IRuntimeContext
             .AddJsonFile("appsettings.json")
             .Build();
 
-        bool dbEnabled = false;
-        bool.TryParse(config.GetSection("LocalDatabase:Enabled").Value, out dbEnabled);
-        var dbPath = config.GetSection("LocalDatabase:Path").Value;
-        if (dbEnabled) LLMDatabase.SetDBPath(dbPath);
+        // Relative paths are resolved against the executable directory, not the
+        // current working directory (the host is usually started by an MCP client
+        // with an arbitrary working directory).
+        string ResolvePath(string path)
+        {
+            return Path.IsPathFullyQualified(path) ? path : Path.GetFullPath(path, SysUtils.GetBinPath());
+        }
+
+        bool GetFlag(string key)
+        {
+            bool.TryParse(config.GetSection(key).Value, out bool value);
+            return value;
+        }
+
+        bool dbEnabled = GetFlag("LocalDatabase:Enabled");
+
+        bool memoryEnabled = GetFlag("LocalDatabase:MemoryEnabled");
+        bool profileEnabled = GetFlag("LocalDatabase:ProfileEnabled");
+        bool tasksEnabled = GetFlag("LocalDatabase:TasksEnabled");
+        bool ftsEnabled = GetFlag("LocalDatabase:FTSEnabled");
+
+        // Database-dependent features must not run against an uninitialized database.
+        if (!dbEnabled && (memoryEnabled || profileEnabled || tasksEnabled || ftsEnabled)) {
+            Logger.GetLogger()?.WriteInfo("WARNING: LocalDatabase:Enabled is false - memory/profile/tasks features are forced off.");
+            memoryEnabled = false;
+            profileEnabled = false;
+            tasksEnabled = false;
+            ftsEnabled = false;
+        }
+
+        if (dbEnabled) {
+            string dbPath = config.GetSection("LocalDatabase:Path").Value;
+            if (string.IsNullOrWhiteSpace(dbPath))
+                throw new InvalidOperationException("LocalDatabase:Path is not configured in appsettings.json.");
+            LLMDatabase.SetDBPath(ResolvePath(dbPath));
+        }
+
+        MemoryEnabled = memoryEnabled;
+        ProfileEnabled = profileEnabled;
+        TasksEnabled = tasksEnabled;
+        FTSEnabled = ftsEnabled;
 
         string strAllowedDirectories = config.GetSection("FileSystem:AllowedDirectories").Value;
-        var allowedDirectories = strAllowedDirectories.Split(';');
+        if (string.IsNullOrWhiteSpace(strAllowedDirectories))
+            throw new InvalidOperationException("FileSystem:AllowedDirectories is not configured in appsettings.json.");
 
-        bool memoryEnabled = false;
-        bool.TryParse(config.GetSection("LocalDatabase:MemoryEnabled").Value, out memoryEnabled);
-        MemoryEnabled = memoryEnabled;
-
-        bool profileEnabled = false;
-        bool.TryParse(config.GetSection("LocalDatabase:ProfileEnabled").Value, out profileEnabled);
-        ProfileEnabled = profileEnabled;
-
-        bool tasksEnabled = false;
-        bool.TryParse(config.GetSection("LocalDatabase:TasksEnabled").Value, out tasksEnabled);
-        TasksEnabled = tasksEnabled;
-
-        bool ftsEnabled = false;
-        bool.TryParse(config.GetSection("LocalDatabase:FTSEnabled").Value, out ftsEnabled);
-        FTSEnabled = ftsEnabled;
+        var allowedDirectories = strAllowedDirectories
+            .Split(';', StringSplitOptions.RemoveEmptyEntries)
+            .Select(dir => ResolvePath(dir))
+            .ToArray();
 
         fMCPServer = mcpServer;
         fFileSystem = new FileSystemService(allowedDirectories);

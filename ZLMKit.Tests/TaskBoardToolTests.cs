@@ -10,7 +10,14 @@ namespace ZLMKit.Tests;
 [TestFixture]
 public class TaskBoardToolTests : MCPToolTests
 {
-    public TaskBoardToolTests() : base()
+    [OneTimeSetUp]
+    public void FixtureSetup()
+    {
+        InitDatabase("taskboard");
+    }
+
+    [SetUp]
+    public void TestSetup()
     {
         LLMDatabase.ClearDatabase();
     }
@@ -145,8 +152,7 @@ public class TaskBoardToolTests : MCPToolTests
         Assert.IsNotNull(task);
         var storedNextSteps = JsonSerializer.Deserialize<string[]>(task.NextStepsJson);
         Assert.AreEqual(nextSteps.Length, storedNextSteps.Length);
-        for (int i = 0; i < nextSteps.Length; i++)
-        {
+        for (int i = 0; i < nextSteps.Length; i++) {
             Assert.AreEqual(nextSteps[i], storedNextSteps[i]);
         }
     }

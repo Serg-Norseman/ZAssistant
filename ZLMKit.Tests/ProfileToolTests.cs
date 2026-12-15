@@ -10,7 +10,14 @@ namespace ZLMKit.Tests;
 [TestFixture]
 public class ProfileToolTests : MCPToolTests
 {
-    public ProfileToolTests() : base()
+    [OneTimeSetUp]
+    public void FixtureSetup()
+    {
+        InitDatabase("profile");
+    }
+
+    [SetUp]
+    public void TestSetup()
     {
         LLMDatabase.ClearDatabase();
     }
@@ -59,17 +66,14 @@ public class ProfileToolTests : MCPToolTests
         Assert.IsTrue(result[0].Text.Contains("}"));
 
         // Parse the JSON result to verify content
-        try
-        {
+        try {
             var preferences = JsonSerializer.Deserialize<Dictionary<string, string>>(result[0].Text);
             Assert.IsNotNull(preferences);
             Assert.IsTrue(preferences.ContainsKey("research_focus"));
             Assert.IsTrue(preferences.ContainsKey("preferred_language"));
             Assert.AreEqual("genealogy", preferences["research_focus"]);
             Assert.AreEqual("English", preferences["preferred_language"]);
-        }
-        catch (JsonException)
-        {
+        } catch (JsonException) {
             Assert.Fail("Result should be valid JSON");
         }
     }

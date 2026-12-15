@@ -10,6 +10,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using SQLite;
 
 namespace ZLMKit.Database;
@@ -31,19 +32,12 @@ public static class LLMDatabase
 
 
     // Current database version
-    private const int CURRENT_DB_VERSION = 2;
+    private const int CURRENT_DB_VERSION = 1;
 
     // List of SQL commands to create tables with version indication when they were added
     private static readonly Dictionary<int, string[]> MigrationSQL = new Dictionary<int, string[]>
     {
         { 1, new string[] {
-            @"CREATE TABLE IF NOT EXISTS [assistant_summary] (
-                [session_id] TEXT NOT NULL PRIMARY KEY,
-                [global_summary] TEXT,
-                [session_summary] TEXT,
-                [updated_at] TEXT
-            )",
-
             @"CREATE TABLE IF NOT EXISTS [assistant_tasks] (
                 [task_id] INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
                 [status] TEXT,
@@ -114,6 +108,17 @@ public static class LLMDatabase
     private static string fDBPath = string.Empty;
     private static SQLiteConnection fConnection;
 
+    // A single static connection is shared by all threads (including per-request
+    // Task.Run handlers in the HTTP mode), so every access must be serialized.
+    private static readonly SemaphoreSlim fDbLock = new SemaphoreSlim(1, 1);
+
+    /// <summary>
+    /// Service keys stored in user_preferences, hidden from the profile tools and prompt injection.
+    /// </summary>
+    internal static readonly HashSet<string> ServicePrefKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "DBVer"
+    };
+
     public static string GetDBPath()
     {
         return fDBPath;
@@ -121,8 +126,25 @@ public static class LLMDatabase
 
     public static void SetDBPath(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("Database path is not configured (LocalDatabase:Path).");
+
         fDBPath = path;
         CheckAndUpdateDatabase(); // Check and update database when setting path
+    }
+
+    private static SQLiteConnection OpenConnection()
+    {
+        var conn = new SQLiteConnection(fDBPath);
+
+        // busy_timeout is per-connection, so it must be set on every open;
+        // journal_mode=WAL is persistent in the database file, but re-asserting
+        // it is idempotent and cheap. Both pragmas return a result row,
+        // so they must go through ExecuteScalar.
+        conn.ExecuteScalar<string>("PRAGMA busy_timeout = 5000;");
+        conn.ExecuteScalar<string>("PRAGMA journal_mode = WAL;");
+
+        return conn;
     }
 
     private static int GetCurrentDBVersion(SQLiteConnection conn)
@@ -187,27 +209,35 @@ public static class LLMDatabase
     /// </summary>
     internal static void ClearDatabase()
     {
-        CheckConnection();
+        WithDbLock(() => {
+            fConnection.Execute("DELETE FROM assistant_tasks;");
+            fConnection.Execute("DELETE FROM memory_relations;");
+            fConnection.Execute("DELETE FROM memory_observations;");
+            fConnection.Execute("DELETE FROM memory_entities;");
 
-        fConnection.Execute("DELETE FROM assistant_summary;");
-        fConnection.Execute("DELETE FROM assistant_tasks;");
-        fConnection.Execute("DELETE FROM memory_relations;");
-        fConnection.Execute("DELETE FROM memory_observations;");
-        fConnection.Execute("DELETE FROM memory_entities;");
-        fConnection.Execute("DELETE FROM user_preferences;");
+            // Keep the DBVer service key: it is not user data, and losing it could
+            // trigger a repeated migration pass (with FTS re-population) on reuse.
+            fConnection.Execute("DELETE FROM user_preferences WHERE pref_key <> 'DBVer';");
+        });
     }
 
     private static void CheckConnection()
     {
         if (fConnection != null) return;
 
-        if (File.Exists(fDBPath)) {
-            fConnection = new SQLiteConnection(fDBPath);
-        } else {
-            fConnection = new SQLiteConnection(fDBPath);
-            fConnection.ExecuteScalar<string>("PRAGMA journal_mode = WAL;");
-            fConnection.ExecuteScalar<string>("PRAGMA auto_vacuum = FULL;");
+        // Ensure the database directory exists: SQLite never creates it itself,
+        // so without this the first run fails with "Cannot open database file".
+        string dbDir = Path.GetDirectoryName(Path.GetFullPath(fDBPath));
+        if (!string.IsNullOrEmpty(dbDir) && !Directory.Exists(dbDir)) {
+            Directory.CreateDirectory(dbDir);
+        }
 
+        bool isNewDatabase = !File.Exists(fDBPath);
+
+        fConnection = OpenConnection();
+        fConnection.ExecuteScalar<string>("PRAGMA auto_vacuum = FULL;");
+
+        if (isNewDatabase) {
             // Execute migrations to create tables
             for (int version = 1; version <= CURRENT_DB_VERSION; version++) {
                 ExecuteMigration(fConnection, version);
@@ -217,103 +247,82 @@ public static class LLMDatabase
         }
     }
 
+    private static void WithDbLock(Action action)
+    {
+        fDbLock.Wait();
+        try {
+            CheckConnection();
+            action();
+        } finally {
+            fDbLock.Release();
+        }
+    }
+
+    private static T WithDbLock<T>(Func<T> action)
+    {
+        fDbLock.Wait();
+        try {
+            CheckConnection();
+            return action();
+        } finally {
+            fDbLock.Release();
+        }
+    }
+
     // Check database version and execute migrations if necessary
     public static void CheckAndUpdateDatabase()
     {
         if (!File.Exists(fDBPath))
             return; // Database will be created on first connection
 
-        using (var conn = new SQLiteConnection(fDBPath)) {
-            int currentVersion = GetCurrentDBVersion(conn);
+        fDbLock.Wait();
+        try {
+            using (var conn = OpenConnection()) {
+                int currentVersion = GetCurrentDBVersion(conn);
 
-            // If current version is less than required, execute migrations
-            if (currentVersion < CURRENT_DB_VERSION) {
-                for (int version = currentVersion + 1; version <= CURRENT_DB_VERSION; version++) {
-                    ExecuteMigration(conn, version);
+                // If current version is less than required, execute migrations
+                if (currentVersion < CURRENT_DB_VERSION) {
+                    for (int version = currentVersion + 1; version <= CURRENT_DB_VERSION; version++) {
+                        ExecuteMigration(conn, version);
+                    }
+
+                    // Update version in database
+                    SetDBVersion(conn, CURRENT_DB_VERSION);
                 }
-
-                // Update version in database
-                SetDBVersion(conn, CURRENT_DB_VERSION);
             }
+        } finally {
+            fDbLock.Release();
         }
     }
-
-    #region Patterns
-
-    /*public static (int totalPatterns, IList<string> uniqueCenturies) GetPatternStats()
-    {
-        CheckConnection();
-        var totalCount = fConnection.ExecuteScalar<int>("select count(*) from [extraction_patterns]");
-        var uniqueCenturies = fConnection.QueryScalars<string>("select distinct [century] from [extraction_patterns] where [century] is not null and [century] != ''");
-        return (totalCount, uniqueCenturies);
-    }
-
-    public static string ExportPatternsToJson()
-    {
-        var patterns = GetPatterns(null);
-        return JsonSerializer.Serialize(patterns, new JsonSerializerOptions { WriteIndented = true });
-    }*/
-
-    #endregion
-
-    #region Context
-
-    /// <summary>
-    /// Extract context summarization.
-    /// </summary>
-    internal static AssistantSummary GetSummary(string sessionId)
-    {
-        CheckConnection();
-        return fConnection.Table<AssistantSummary>().Where(s => s.SessionId == sessionId).FirstOrDefault();
-    }
-
-    internal static void InsertSummary(AssistantSummary summary)
-    {
-        CheckConnection();
-        fConnection.Insert(summary);
-    }
-
-    internal static void UpdateSummary(AssistantSummary summary)
-    {
-        CheckConnection();
-        fConnection.Update(summary);
-    }
-
-    #endregion
 
     #region Profile
 
     /// <summary>
-    /// Extract user profile and preferences
+    /// Extract user profile and preferences (service keys like DBVer are excluded).
     /// </summary>
     internal static List<UserPreference> GetUserPreferences()
     {
-        CheckConnection();
-        return fConnection.Table<UserPreference>().ToList();
+        return WithDbLock(() => fConnection.Table<UserPreference>().Where(p => !ServicePrefKeys.Contains(p.PrefKey)).ToList());
     }
 
     internal static UserPreference GetPreference(string normalizedKey)
     {
-        CheckConnection();
-        return fConnection.Table<UserPreference>().Where(p => p.PrefKey == normalizedKey).FirstOrDefault();
+        return WithDbLock(() => fConnection.Table<UserPreference>().Where(p => p.PrefKey == normalizedKey).FirstOrDefault());
     }
 
     internal static void InsertPreference(UserPreference newPref)
     {
-        CheckConnection();
-        fConnection.Insert(newPref);
+        WithDbLock(() => fConnection.Insert(newPref));
     }
 
     internal static void UpdatePreference(UserPreference existingPref)
     {
-        CheckConnection();
-        fConnection.Update(existingPref);
+        WithDbLock(() => fConnection.Update(existingPref));
     }
 
     internal static void DeletePreference(UserPreference existing)
     {
-        CheckConnection();
-        fConnection.Delete(existing);
+        WithDbLock(() => fConnection.Delete(existing));
     }
 
     #endregion
@@ -325,26 +334,22 @@ public static class LLMDatabase
     /// </summary>
     internal static List<AssistantTask> GetActiveTasks()
     {
-        CheckConnection();
-        return fConnection.Table<AssistantTask>().Where(t => t.Status == "ACTIVE").ToList();
+        return WithDbLock(() => fConnection.Table<AssistantTask>().Where(t => t.Status == "ACTIVE").ToList());
     }
 
     internal static AssistantTask GetTask(int taskId)
     {
-        CheckConnection();
-        return fConnection.Table<AssistantTask>().Where(t => t.TaskId == taskId).FirstOrDefault();
+        return WithDbLock(() => fConnection.Table<AssistantTask>().Where(t => t.TaskId == taskId).FirstOrDefault());
     }
 
     internal static void InsertTask(AssistantTask value)
     {
-        CheckConnection();
-        fConnection.Insert(value);
+        WithDbLock(() => fConnection.Insert(value));
     }
 
     internal static void UpdateTask(AssistantTask value)
     {
-        CheckConnection();
-        fConnection.Update(value);
+        WithDbLock(() => fConnection.Update(value));
     }
 
     #endregion
@@ -353,24 +358,25 @@ public static class LLMDatabase
 
     internal static List<QMemoryEntity> SearchMemoryEntitiesFTS(string query, int limit = 10)
     {
-        CheckConnection();
         try {
-            var sql = @"
-                WITH matched_entities AS (
-                    SELECT DISTINCT mo.entity_id
-                    FROM memory_observations_fts fts
-                    JOIN memory_observations mo ON mo.id = fts.id
-                    WHERE memory_observations_fts MATCH ?
-                    ORDER BY bm25(memory_observations_fts)
-                    LIMIT ?
-                )
-                SELECT me.[id], me.[name], me.[type], group_concat(all_mo.content, char(10)) AS [content]
-                FROM matched_entities target
-                JOIN memory_entities me ON target.entity_id = me.id
-                JOIN memory_observations all_mo ON me.id = all_mo.entity_id
-                GROUP BY me.id, me.name, me.type";
+            return WithDbLock(() => {
+                var sql = @"
+                    WITH matched_entities AS (
+                        SELECT DISTINCT mo.entity_id
+                        FROM memory_observations_fts fts
+                        JOIN memory_observations mo ON mo.id = fts.id
+                        WHERE memory_observations_fts MATCH ?
+                        ORDER BY bm25(memory_observations_fts)
+                        LIMIT ?
+                    )
+                    SELECT me.[id], me.[name], me.[type], group_concat(all_mo.content, char(10)) AS [content]
+                    FROM matched_entities target
+                    JOIN memory_entities me ON target.entity_id = me.id
+                    JOIN memory_observations all_mo ON me.id = all_mo.entity_id
+                    GROUP BY me.id, me.name, me.type";
 
-            return fConnection.Query<QMemoryEntity>(sql, query, limit);
+                return fConnection.Query<QMemoryEntity>(sql, query, limit);
+            });
         } catch (Exception ex) {
             // FTS table might not exist yet, fallback to regular search
             return new List<QMemoryEntity>();
@@ -379,84 +385,76 @@ public static class LLMDatabase
 
     internal static int GetEntityId(string name)
     {
-        CheckConnection();
-
-        var sql = @"SELECT me.[id] FROM memory_entities me WHERE me.[name] = ?";
-        var entity = fConnection.Query<MemoryEntity>(sql, name).FirstOrDefault();
-        return (entity != null) ? entity.Id : 0;
+        return WithDbLock(() => {
+            var sql = @"SELECT me.[id] FROM memory_entities me WHERE me.[name] = ?";
+            var entity = fConnection.Query<MemoryEntity>(sql, name).FirstOrDefault();
+            return (entity != null) ? entity.Id : 0;
+        });
     }
 
     internal static QMemoryEntity GetEntity(int id)
     {
-        CheckConnection();
+        return WithDbLock(() => {
+            var sql = @"
+                    SELECT me.[id], me.[name], me.[type], group_concat(all_mo.content, char(10)) AS [content]
+                    FROM memory_entities me
+                    JOIN memory_observations all_mo ON me.id = all_mo.entity_id
+                    WHERE me.id = ?
+                    GROUP BY me.id, me.name, me.type";
 
-        var sql = @"
-                SELECT me.[id], me.[name], me.[type], group_concat(all_mo.content, char(10)) AS [content]
-                FROM memory_entities me
-                JOIN memory_observations all_mo ON me.id = all_mo.entity_id
-                WHERE me.id = ?
-                GROUP BY me.id, me.name, me.type";
-
-        return fConnection.Query<QMemoryEntity>(sql, id).FirstOrDefault();
+            return fConnection.Query<QMemoryEntity>(sql, id).FirstOrDefault();
+        });
     }
 
     internal static List<MemoryObservation> GetAllObservations()
     {
-        CheckConnection();
-        return fConnection.Table<MemoryObservation>().ToList();
+        return WithDbLock(() => fConnection.Table<MemoryObservation>().ToList());
     }
 
     internal static IList<MemoryObservation> GetObservationEmbeddings()
     {
-        CheckConnection();
-        return fConnection.Query<MemoryObservation>("select [id], [entity_id], [content], [embedding] from [memory_observations] where [embedding] is not null");
+        return WithDbLock(() => fConnection.Query<MemoryObservation>("select [id], [entity_id], [content], [embedding] from [memory_observations] where [embedding] is not null"));
     }
 
     internal static MemoryObservation GetObservation(int id)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryObservation>().Where(o => o.Id == id).FirstOrDefault();
+        return WithDbLock(() => fConnection.Table<MemoryObservation>().Where(o => o.Id == id).FirstOrDefault());
     }
 
     internal static List<MemoryObservation> GetObservationsByEntityId(int entityId)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryObservation>().Where(o => o.EntityId == entityId).ToList();
+        return WithDbLock(() => fConnection.Table<MemoryObservation>().Where(o => o.EntityId == entityId).ToList());
     }
 
     internal static void InsertObservation(MemoryObservation observation)
     {
-        CheckConnection();
-        fConnection.Insert(observation);
+        WithDbLock(() => fConnection.Insert(observation));
     }
 
     internal static void UpdateObservation(MemoryObservation observation)
     {
-        CheckConnection();
-        fConnection.Update(observation);
+        WithDbLock(() => fConnection.Update(observation));
     }
 
     internal static void DeleteObservation(MemoryObservation observation)
     {
-        CheckConnection();
-        fConnection.Delete(observation);
+        WithDbLock(() => fConnection.Delete(observation));
     }
 
     internal static void DeleteAllObservations(int entityId)
     {
-        CheckConnection();
-        fConnection.Execute("delete from [memory_observations] where [entity_id] = ?", entityId);
+        WithDbLock(() => fConnection.Execute("delete from [memory_observations] where [entity_id] = ?", entityId));
     }
 
     internal static List<MemoryEntity> GetAllEntities(string type)
     {
-        CheckConnection();
-
-        if (string.IsNullOrEmpty(type)) {
-            return fConnection.Table<MemoryEntity>().ToList();
-        } else {
-            return fConnection.Query<MemoryEntity>("select [id], [name], [type] from [memory_entities] where lower([type]) = ?", type.ToLowerInvariant());
-        }
+        return WithDbLock(() => {
+            if (string.IsNullOrEmpty(type)) {
+                return fConnection.Table<MemoryEntity>().ToList();
+            } else {
+                return fConnection.Query<MemoryEntity>("select [id], [name], [type] from [memory_entities] where lower([type]) = ?", type.ToLowerInvariant());
+            }
+        });
     }
 
     internal static void InsertEntity(MemoryEntity entity)
@@ -464,8 +462,7 @@ public static class LLMDatabase
         // avoid `no such table: QMemoryEntity`
         if (entity is QMemoryEntity) entity = entity.Clone();
 
-        CheckConnection();
-        fConnection.Insert(entity);
+        WithDbLock(() => fConnection.Insert(entity));
     }
 
     internal static void UpdateEntity(MemoryEntity entity)
@@ -473,8 +470,7 @@ public static class LLMDatabase
         // avoid `no such table: QMemoryEntity`
         if (entity is QMemoryEntity) entity = entity.Clone();
 
-        CheckConnection();
-        fConnection.Update(entity);
+        WithDbLock(() => fConnection.Update(entity));
     }
 
     internal static void DeleteEntity(MemoryEntity entity)
@@ -482,50 +478,42 @@ public static class LLMDatabase
         // avoid `no such table: QMemoryEntity`
         if (entity is QMemoryEntity) entity = entity.Clone();
 
-        CheckConnection();
-        fConnection.Delete(entity);
+        WithDbLock(() => fConnection.Delete(entity));
     }
 
     internal static MemoryRelation GetRelation(int src, int trg, string pred)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryRelation>().Where(r => r.SourceEntityId == src && r.Predicate == pred && r.TargetEntityId == trg).FirstOrDefault();
+        return WithDbLock(() => fConnection.Table<MemoryRelation>().Where(r => r.SourceEntityId == src && r.Predicate == pred && r.TargetEntityId == trg).FirstOrDefault());
     }
 
     internal static MemoryRelation GetRelationById(int relationId)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryRelation>().Where(r => r.RelationId == relationId).FirstOrDefault();
+        return WithDbLock(() => fConnection.Table<MemoryRelation>().Where(r => r.RelationId == relationId).FirstOrDefault());
     }
 
     internal static List<MemoryRelation> GetRelationBySource(int id)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryRelation>().Where(r => r.SourceEntityId == id).ToList();
+        return WithDbLock(() => fConnection.Table<MemoryRelation>().Where(r => r.SourceEntityId == id).ToList());
     }
 
     internal static List<MemoryRelation> GetRelationByTarget(int id)
     {
-        CheckConnection();
-        return fConnection.Table<MemoryRelation>().Where(r => r.TargetEntityId == id).ToList();
+        return WithDbLock(() => fConnection.Table<MemoryRelation>().Where(r => r.TargetEntityId == id).ToList());
     }
 
     internal static void InsertRelation(MemoryRelation relation)
     {
-        CheckConnection();
-        fConnection.Insert(relation);
+        WithDbLock(() => fConnection.Insert(relation));
     }
 
     internal static void UpdateRelation(MemoryRelation relation)
     {
-        CheckConnection();
-        fConnection.Update(relation);
+        WithDbLock(() => fConnection.Update(relation));
     }
 
     internal static void DeleteRelation(MemoryRelation relation)
     {
-        CheckConnection();
-        fConnection.Delete(relation);
+        WithDbLock(() => fConnection.Delete(relation));
     }
 
     #endregion

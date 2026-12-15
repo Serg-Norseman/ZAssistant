@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using ZLMKit.Database;
-using ZLMKit.LMChat;
 using ZLMKit.MCP;
 using ZLMKit.Protocols;
 using ZLMKit.Utilities;
@@ -14,16 +13,19 @@ public class MCPToolTests
 {
     protected readonly IRuntimeContext fContext;
 
-    static MCPToolTests()
-    {
-        //LangMan.DefInit();
-        //MCPController.InitFeatures(embedded: false, pureMode: false, tdeMode: true, ragMode: true);
-        LLMDatabase.SetDBPath(Path.Combine(SysUtils.GetBinPath(), "test.db"));
-    }
-
     public MCPToolTests()
     {
         fContext = new TestRuntimeContext();
+    }
+
+    /// <summary>
+    /// Points the static LLMDatabase at a fixture-specific file. Call from
+    /// OneTimeSetUp of every database fixture: NUnit runs fixtures sequentially,
+    /// so switching the static path per fixture removes the shared-state dependency.
+    /// </summary>
+    protected static void InitDatabase(string fixtureName)
+    {
+        LLMDatabase.SetDBPath(Path.Combine(SysUtils.GetBinPath(), $"test_{fixtureName}.db"));
     }
 
     public static List<MCPContent> ExecTool(BaseTool tool, IRuntimeContext context, string jsonString)
@@ -38,7 +40,6 @@ public class MCPToolTests
 public class TestRuntimeContext : IRuntimeContext
 {
     public IMCPServer Server { get; } = null;
-    public ILMChat Client { get; } = null;
 
     public string DefaultTimeFormat { get { return "yyyy-MM-dd HH:mm:ss"; } }
 

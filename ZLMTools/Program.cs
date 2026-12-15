@@ -19,7 +19,7 @@ internal class Program
             RuntimeContext.Initialize();
             var server = new MCPServer();
             server.Context = new RuntimeContext(server);
-            server.InitFeatures(false, false);
+            server.InitFeatures(false);
             server.Run();
         } catch (Exception ex) {
             MCPServer.Log($"Fatal error during initialization: {ex}");

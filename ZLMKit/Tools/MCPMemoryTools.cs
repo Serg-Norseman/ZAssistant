@@ -126,7 +126,11 @@ internal class UpsertMemoryEntityTool : BaseTool
         int resultId = service.AddOrUpdateEntity(context, entityId, name, type, content);
 
         if (resultId <= 0) {
-            string reason = (resultId == -1) ? "An entity with this name exists." : "Internal error.";
+            string reason = (resultId == -1)
+                ? "An entity with this name exists."
+                : (resultId == -3)
+                    ? "Entity name is required for a new entity."
+                    : "Internal error.";
 
             return MCPContent.CreateSimpleContent($"❌ Entity '{name}' [{type}] is not recorded. {reason}");
         } else {

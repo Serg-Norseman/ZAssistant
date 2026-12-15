@@ -17,8 +17,5 @@ rmdir .\ZLMKit\obj /s /q
 rmdir .\ZLMKit.Tests\bin /s /q
 rmdir .\ZLMKit.Tests\obj /s /q
 
-rmdir .\ZAssistant\bin /s /q
-rmdir .\ZAssistant\obj /s /q
-
 rmdir .\ZLMTools\bin /s /q
 rmdir .\ZLMTools\obj /s /q
