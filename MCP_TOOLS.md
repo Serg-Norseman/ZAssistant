@@ -2,6 +2,8 @@
 
 This document provides a comprehensive overview of all MCP tools available in the ZLMKit library. These tools are designed to extend the capabilities of AI assistants by providing access to various system functions, file operations, memory management, and task coordination. This documentation is intended for AI systems that need to understand and utilize these tools effectively.
 
+**Tool availability depends on the host configuration**: the Memory, Profile and Task Board groups are registered only when the corresponding `LocalDatabase:*Enabled` flags are set in the host's `appsettings.json`; the Meta tools (`search_tool`, `use_tool`) exist only in TDE mode (for weak local models). The default ZLMTools stdio configuration exposes 28 tools (agent + file system + memory + profile).
+
 ## Knowledge Graph Memory Concept
 
 The ZLMKit implements a persistent memory system using a local knowledge graph, allowing the assistant to remember information across different chat sessions.
@@ -41,22 +43,6 @@ Observations are discrete pieces of information about an entity. They are:
 - **Description**: Generates a new unique identifier (UID; string format, 32 chars).
 - **Parameters**: None
 - **Returns**: A new GUID in string format without dashes.
-
-## Context Tools
-
-### get_context_summary
-- **Description**: Retrieve the session context summary containing global history and current session accumulation.
-- **Parameters**: 
-  - `session_id` (string): The unique identifier of the user session.
-- **Returns**: Summary of the session context including historical interactions.
-
-### save_chat_milestone
-- **Description**: Force-save an important dialogue milestone to the long-term session log.
-- **Parameters**: 
-  - `session_id` (string): The unique identifier of the user session.
-  - `user_line` (string): The user's message to be recorded.
-  - `assistant_line` (string): The assistant's response to be recorded.
-- **Returns**: Confirmation of successful recording to the session log.
 
 ## File System Tools
 
@@ -106,6 +92,7 @@ Observations are discrete pieces of information about an entity. They are:
   - `path` (string): The file or directory path to search within.
   - `pattern` (string): The regular expression pattern to search for (case-insensitive).
 - **Returns**: List of files with line numbers and content where matches were found.
+- **Limits**: recursion depth 16, files over 2 MB and binary files are skipped (with skip counters), results capped at 500 matches (truncation marker appended), regex execution is capped at 2 seconds.
 
 ### get_file_info
 - **Description**: Retrieve metadata about a file or directory, including its type (file/directory), size in bytes, creation and modification time in formatted strings.
@@ -121,7 +108,7 @@ Observations are discrete pieces of information about an entity. They are:
 - **Returns**: Confirmation of successful append operation.
 
 ### edit_file
-- **Description**: Searches for a regex pattern in a file and replaces all occurrences with the provided replacement string.
+- **Description**: Searches for a regex pattern in a file and replaces all occurrences with the provided replacement string. The replacement is applied literally ('$' sequences are not treated as substitution patterns). If the pattern matches nothing, the file is left unchanged.
 - **Parameters**: 
   - `path` (string): The path of the file to modify.
   - `pattern` (string): The regular expression pattern to search for.
@@ -213,7 +200,7 @@ Observations are discrete pieces of information about an entity. They are:
   - `relation_id` (integer): ID of the relation to delete.
 - **Returns**: Confirmation of successful relation deletion.
 
-## Meta Tools
+## Meta Tools (TDE mode only)
 
 ### search_tool
 - **Description**: Search available tools by keywords. Don't mix keywords for multiple tools at the same time.

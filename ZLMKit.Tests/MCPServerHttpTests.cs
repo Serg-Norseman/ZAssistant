@@ -121,6 +121,17 @@ public class MCPServerHttpTests
     }
 
     [Test]
+    public async Task ToolsCall_UnknownTool_InvalidParams()
+    {
+        var (status, _, body) = await PostAsync(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}");
+
+        Assert.AreEqual(System.Net.HttpStatusCode.OK, status);
+        Assert.IsTrue(body.Contains("-32602"), "unknown tool must be Invalid Params, got: " + body);
+        Assert.IsFalse(body.Contains("\"isError\""), body);
+    }
+
+    [Test]
     public async Task ToolsCall_ArgsWithInitializeWord_NotTreatedAsInitialize()
     {
         // Regression [m3]: tool arguments containing the literal "initialize" string

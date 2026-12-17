@@ -377,6 +377,15 @@ public class MCPServer : IMCPServer
             string toolName = nameElem.GetString()!;
             p.TryGetProperty("arguments", out var arguments);
 
+            // An unknown tool is Invalid Params per the MCP specification,
+            // not a tool-level error result.
+            if (!fTools.ContainsKey(toolName)) {
+                return new MCPResponse {
+                    Id = request.Id,
+                    Error = MCPError.InvalidParams($"Unknown tool: {toolName}")
+                };
+            }
+
             // Execute an MCP tool call by name and arguments.
             var content = ExecuteTool(toolName, arguments);
 

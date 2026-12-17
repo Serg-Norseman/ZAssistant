@@ -10,8 +10,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using BSLib;
 using ZLMKit.Protocols;
-using ZLMKit.Utilities;
 
 namespace ZLMKit.MCP;
 
@@ -67,6 +67,8 @@ public static class MCPToolDiscovery
     {
         fTools[tool.Name] = tool;
 
+        // Re-registration replaces the previous entry instead of duplicating it
+        fRegistry.RemoveAll(m => m.Tool.Name == tool.Name);
         fRegistry.Add(new ToolMetadata(
             Tool: tool,
             NameTags: ExtractTags(tool.Name, true),
@@ -132,7 +134,7 @@ public static class MCPToolDiscovery
             foreach (var t in targetTokens) {
                 if (t == q) matches += 1.0; // A complete match
                 else if (t.Contains(q) || q.Contains(t)) matches += 0.5; // Partial
-                else if (SysUtils.Levenshtein(q, t) <= 1) matches += 0.3; // Typo
+                else if (IndistinctMatching.LevenshteinDistance(q, t) <= 1) matches += 0.3; // Typo
             }
         }
         return matches / targetTokens.Length;

@@ -41,20 +41,44 @@ public class FileSystemService : IFileSystem
             .ToHashSet();
     }
 
+    // Path comparison is case-insensitive only on case-insensitive filesystems
+    private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+
+    private bool IsAllowedPath(string fullPath)
+    {
+        return _allowedDirectories.Any(allowed =>
+            fullPath.Equals(allowed, PathComparison) ||
+            fullPath.StartsWith(allowed + Path.DirectorySeparatorChar, PathComparison));
+    }
+
     private string ValidateAndGetPath(string requestedPath)
     {
-        bool isRelative = !Path.IsPathFullyQualified(requestedPath);
-        string fullPath = !isRelative ? Path.GetFullPath(requestedPath) : Path.GetFullPath(requestedPath, _allowedDirectories.First());
+        string fullPath = Path.IsPathFullyQualified(requestedPath)
+            ? Path.GetFullPath(requestedPath)
+            : ResolveRelativePath(requestedPath);
 
-        bool isAllowed = _allowedDirectories.Any(allowed =>
-            fullPath.Equals(allowed, StringComparison.OrdinalIgnoreCase) ||
-            fullPath.StartsWith(allowed + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
-
-        if (!isAllowed) {
+        if (!IsAllowedPath(fullPath)) {
             throw new UnauthorizedAccessException($"Access denied: Path '{requestedPath}' is outside allowed directories.");
         }
 
         return fullPath;
+    }
+
+    private string ResolveRelativePath(string requestedPath)
+    {
+        // A relative path is anchored to the first allowed directory
+        // where the requested file or directory actually exists
+        foreach (var allowed in _allowedDirectories) {
+            var candidate = Path.GetFullPath(requestedPath, allowed);
+            if (File.Exists(candidate) || Directory.Exists(candidate)) {
+                return candidate;
+            }
+        }
+
+        // Nothing exists: anchor to the first directory to produce a meaningful error
+        return Path.GetFullPath(requestedPath, _allowedDirectories.First());
     }
 
     private static void CheckReadSize(string validPath, long maxBytes)
@@ -277,10 +301,16 @@ public class FileSystemService : IFileSystem
 
         //Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
         Regex regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Singleline, RegexMatchTimeout);
-        replacement = Regex.Unescape(replacement);
 
-        string newContent = regex.Replace(originalContent, replacement);
-        File.WriteAllText(validPath, newContent);
+        // No matches: the file is left untouched
+        if (!regex.IsMatch(originalContent)) {
+            return false;
+        }
+
+        // MatchEvaluator keeps the replacement literal: '$' sequences are not
+        // treated as substitution patterns, and escapes stay as typed.
+        string newContent = regex.Replace(originalContent, match => replacement);
+        File.WriteAllText(validPath, newContent, Encoding.UTF8);
         return true;
     }
 }

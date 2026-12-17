@@ -154,4 +154,44 @@ public class FileSystemServiceTests
         Assert.IsTrue(fFileSystem.UpdateInFile(file, "world", "ZLM"));
         Assert.AreEqual("hello ZLM", File.ReadAllText(file));
     }
+
+    [Test]
+    public void UpdateInFile_NoMatch_FileUntouched()
+    {
+        string dir = MakeDir("update_nomatch");
+        string file = Path.Combine(dir, "u.txt");
+        string original = "unchanged content";
+        File.WriteAllText(file, original);
+
+        Assert.IsFalse(fFileSystem.UpdateInFile(file, "zzz_pattern_zzz", "new"));
+        Assert.AreEqual(original, File.ReadAllText(file));
+    }
+
+    [Test]
+    public void UpdateInFile_ReplacementIsLiteral()
+    {
+        string dir = MakeDir("update_literal");
+        string file = Path.Combine(dir, "u.txt");
+        File.WriteAllText(file, "value = 10");
+
+        // '$' sequences and backslashes must not be interpreted
+        Assert.IsTrue(fFileSystem.UpdateInFile(file, "10", "$&\\n$(price)"));
+        Assert.AreEqual("value = $&\\n$(price)", File.ReadAllText(file));
+    }
+
+    [Test]
+    public void RelativePath_ResolvedAgainstAnyAllowedDirectory()
+    {
+        string dirA = MakeDir("rel_a");
+        string dirB = MakeDir("rel_b");
+        var multiFs = new FileSystemService(new[] { dirA, dirB });
+
+        File.WriteAllText(Path.Combine(dirB, "b.txt"), "in B");
+
+        // The relative path lands inside the second allowed directory
+        Assert.AreEqual("in B", multiFs.ReadFile("b.txt"));
+
+        // A non-existent relative path anchors to the first directory (plain FileNotFound)
+        Assert.Throws<FileNotFoundException>(() => multiFs.ReadFile("missing.txt"));
+    }
 }
